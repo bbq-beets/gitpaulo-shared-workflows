@@ -1,16 +1,19 @@
-name: Test Workflow Timeout
+name: (Shared) Test Workflow Timeout
+
+# Intentionally sleeps for the whole of timeout-minutes, so the job is always
+# cancelled by its timeout (setup time pushes it over).
 
 on:
   workflow_call:
     inputs:
-      duration_minutes:
-        description: "Duration in whole minutes"
-        required: true
-        type: number
       runner_label:
         description: "Runner label"
         required: true
         type: string
+      duration_minutes:
+        description: "Duration in whole minutes"
+        required: true
+        type: number
 
 permissions: {}
 
