@@ -1,0 +1,209 @@
+name: (Shared) Test Resource Stress
+
+# Real (not mocked) resource pressure on a runner:
+#   scenario=cpu  busy-loops `cpu_workers` processes for `duration_minutes`.
+#   scenario=oom  allocates and touches memory until the kernel OOM killer
+#                 SIGKILLs the process (step exits 137).
+#     oom_mode=host       no limit: the whole machine runs out of memory (Linux
+#                         global OOM). The runner itself may be affected, so the
+#                         job can end abruptly and later steps may not run.
+#     oom_mode=container  runs inside `docker run --memory`, so only the
+#                         container's cgroup hits its limit; the job keeps going.
+
+on:
+  workflow_call:
+    inputs:
+      runner_label:
+        description: "Runner label"
+        required: true
+        type: string
+      scenario:
+        description: "cpu or oom"
+        required: true
+        type: string
+      duration_minutes:
+        description: "cpu: minutes to burn CPU (1-120)"
+        required: false
+        type: number
+        default: 5
+      cpu_workers:
+        description: "cpu: busy-loop processes; 0 = one per logical CPU"
+        required: false
+        type: number
+        default: 0
+      oom_mode:
+        description: "oom: host or container"
+        required: false
+        type: string
+        default: host
+      memory_limit_mb:
+        description: "oom container mode: --memory limit in MiB (>= 64)"
+        required: false
+        type: number
+        default: 512
+
+permissions: {}
+
+jobs:
+  stress:
+    name: Stress ${{ inputs.scenario }}${{ inputs.scenario == 'oom' && format(' ({0})', inputs.oom_mode) || '' }} on ${{ inputs.runner_label }}
+    runs-on: ${{ inputs.runner_label }}
+    # Expressions have no arithmetic: 130 covers the 120-minute cap plus setup.
+    timeout-minutes: ${{ inputs.scenario == 'cpu' && 130 || 20 }}
+    env:
+      SCENARIO: ${{ inputs.scenario }}
+      DURATION_MINUTES: ${{ inputs.duration_minutes }}
+      CPU_WORKERS: ${{ inputs.cpu_workers }}
+      OOM_MODE: ${{ inputs.oom_mode }}
+      MEMORY_LIMIT_MB: ${{ inputs.memory_limit_mb }}
+      CONTAINER_NAME: oom-stress-${{ github.run_id }}-${{ github.run_attempt }}
+      CONTAINER_IMAGE: python:3.13-slim
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+
+          case "$SCENARIO" in
+            cpu)
+              is_uint "$DURATION_MINUTES" || fail "duration_minutes must be a whole number"
+              (( DURATION_MINUTES >= 1 && DURATION_MINUTES <= 120 )) || fail "duration_minutes must be 1-120"
+              is_uint "$CPU_WORKERS" || fail "cpu_workers must be a whole number"
+              ;;
+            oom)
+              [[ "$RUNNER_OS" == "Linux" ]] || fail "scenario=oom needs a Linux runner (got $RUNNER_OS)"
+              case "$OOM_MODE" in
+                host) command -v python3 >/dev/null || fail "oom_mode=host needs python3 on the runner" ;;
+                container)
+                  is_uint "$MEMORY_LIMIT_MB" || fail "memory_limit_mb must be a whole number"
+                  (( MEMORY_LIMIT_MB >= 64 )) || fail "memory_limit_mb must be >= 64"
+                  command -v docker >/dev/null || fail "oom_mode=container needs docker on the runner"
+                  ;;
+                *) fail "oom_mode must be 'host' or 'container' (got '$OOM_MODE')" ;;
+              esac
+              ;;
+            *) fail "scenario must be 'cpu' or 'oom' (got '$SCENARIO')" ;;
+          esac
+
+      - name: Machine snapshot
+        shell: bash
+        run: |
+          echo "Start:   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "OS/Arch: $RUNNER_OS/$RUNNER_ARCH"
+          echo "CPUs:    $(getconf _NPROCESSORS_ONLN)"
+          if [[ -r /proc/meminfo ]]; then
+            grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+          fi
+          if [[ -r /sys/fs/cgroup/cgroup.controllers ]]; then
+            echo "cgroup:  v2 ($(cat /proc/self/cgroup))"
+          fi
+          echo "oom_score_adj of this step: $(cat /proc/self/oom_score_adj 2>/dev/null || echo n/a)"
+
+      - name: Burn CPU for ${{ inputs.duration_minutes }}m
+        if: inputs.scenario == 'cpu'
+        shell: bash
+        run: |
+          workers=$CPU_WORKERS
+          (( workers > 0 )) || workers=$(getconf _NPROCESSORS_ONLN)
+
+          pids=()
+          cleanup() { kill "${pids[@]}" 2>/dev/null || true; }
+          trap cleanup EXIT
+
+          echo "Starting $workers busy-loop worker(s) for ${DURATION_MINUTES}m"
+          for ((i = 0; i < workers; i++)); do
+            ( while :; do :; done ) &
+            pids+=("$!")
+          done
+
+          deadline=$((SECONDS + DURATION_MINUTES * 60))
+          while (( SECONDS < deadline )); do
+            remaining=$((deadline - SECONDS))
+            line="remaining=${remaining}s"
+            if [[ -r /proc/loadavg ]]; then
+              line+=" loadavg=$(cut -d' ' -f1-3 /proc/loadavg)"
+            fi
+            if [[ -r /proc/pressure/cpu ]]; then
+              line+=" cpu_psi=$(head -1 /proc/pressure/cpu | cut -d' ' -f2-4)"
+            fi
+            echo "$line"
+            sleep $((remaining < 30 ? remaining : 30))
+          done
+
+          echo "End: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Write memory allocator
+        if: inputs.scenario == 'oom'
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/alloc.py" <<'PY'
+          import time
+
+          CHUNK = 128 * 1024 * 1024
+          PAGE = 4096
+
+          # Volunteer as the OOM killer's first choice to limit collateral damage.
+          try:
+              with open("/proc/self/oom_score_adj", "w") as f:
+                  f.write("1000")
+          except OSError as e:
+              print(f"could not raise oom_score_adj: {e}", flush=True)
+
+          def mem_available_mib():
+              try:
+                  with open("/proc/meminfo") as f:
+                      for line in f:
+                          if line.startswith("MemAvailable:"):
+                              return int(line.split()[1]) // 1024
+              except OSError:
+                  pass
+              return -1
+
+          held = []
+          while True:
+              buf = bytearray(CHUNK)
+              # Write one byte per page so every page is really backed by RAM.
+              buf[::PAGE] = b"\x01" * (CHUNK // PAGE)
+              held.append(buf)
+              print(f"allocated={len(held) * CHUNK // 2**20} MiB "
+                    f"host_MemAvailable={mem_available_mib()} MiB", flush=True)
+              time.sleep(0.05)
+          PY
+
+      - name: Allocate until OOM killed (${{ inputs.oom_mode }})
+        if: inputs.scenario == 'oom'
+        shell: bash
+        run: |
+          echo "Start: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          set +e
+          if [[ "$OOM_MODE" == "container" ]]; then
+            docker run --name "$CONTAINER_NAME" \
+              --memory "${MEMORY_LIMIT_MB}m" --memory-swap "${MEMORY_LIMIT_MB}m" \
+              -v "$RUNNER_TEMP/alloc.py:/alloc.py:ro" \
+              "$CONTAINER_IMAGE" python -u /alloc.py
+          else
+            python3 -u "$RUNNER_TEMP/alloc.py"
+          fi
+          rc=$?
+          set -e
+          echo "End: $(date -u +%Y-%m-%dT%H:%M:%SZ) exit=$rc"
+          if (( rc == 137 )); then
+            echo "::notice::Allocator was SIGKILLed (exit 137), as expected for an OOM kill"
+          fi
+          exit "$rc"
+
+      - name: OOM evidence
+        if: always() && inputs.scenario == 'oom'
+        shell: bash
+        run: |
+          if [[ "$OOM_MODE" == "container" ]]; then
+            docker inspect "$CONTAINER_NAME" \
+              --format 'container exit={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' || true
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+          fi
+          echo "Kernel OOM messages:"
+          sudo -n dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20 \
+            || echo "(none found, or dmesg not readable on this runner)"
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
